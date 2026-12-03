@@ -35,7 +35,7 @@ struct http_client {
     struct http_server *server;
     int file_fd;
     size_t remaining;
-    bool keep;
+    bool keep_alive;
 };
 
 static bool http_cli_handle(int opt, const char *arg, void *ud) {
@@ -51,7 +51,7 @@ static bool http_cli_handle(int opt, const char *arg, void *ud) {
     return true;
 }
 
-static void send_simple(struct conn *c, enum http_code code, const char *type, const char *body, bool keep) {
+static void send_simple(struct conn *c, enum http_code code, const char *type, const char *body, bool keep_alive) {
     struct http_response *res = http_response_new();
     if (res == nullptr) {
         conn_abort(c, ENOMEM);
@@ -60,13 +60,13 @@ static void send_simple(struct conn *c, enum http_code code, const char *type, c
 
     http_response_status(res, code);
     http_response_header(res, "Content-Type", type);
-    http_response_header(res, "Connection", keep ? "keep-alive" : "close");
+    http_response_header(res, "Connection", keep_alive ? "keep_alive-alive" : "close");
     http_response_body(res, body, strlen(body));
 
     const char *out;
     size_t out_len;
     if (http_response_build(res, &out, &out_len) == 0 && conn_write(c, out, out_len) == 0) {
-        if (keep)
+        if (keep_alive)
             conn_read_pause(c);
         else
             conn_close(c);
@@ -76,8 +76,8 @@ static void send_simple(struct conn *c, enum http_code code, const char *type, c
     http_response_free(res);
 }
 
-static void send_error(struct conn *c, enum http_code code, bool keep) {
-    send_simple(c, code, "text/plain", http_code_reason(code), keep);
+static void send_error(struct conn *c, enum http_code code, bool keep_alive) {
+    send_simple(c, code, "text/plain", http_code_reason(code), keep_alive);
 }
 
 static int open_target(const struct http_server *s, struct slice target, char *path, size_t path_len, struct stat *st) {
@@ -101,12 +101,12 @@ static int open_target(const struct http_server *s, struct slice target, char *p
 }
 
 static void handle_request(struct conn *c, struct http_client *cl, const struct http_request *r) {
-    cl->keep = http_wants_keep_alive(r);
+    cl->keep_alive = http_wants_keep_alive(r);
 
     bool is_get = http_name_is(r->method, "GET");
     bool is_head = http_name_is(r->method, "HEAD");
     if (!is_get && !is_head) {
-        send_error(c, HTTP_405_METHOD_NOT_ALLOWED, cl->keep);
+        send_error(c, HTTP_405_METHOD_NOT_ALLOWED, cl->keep_alive);
         return;
     }
 
@@ -114,7 +114,7 @@ static void handle_request(struct conn *c, struct http_client *cl, const struct 
     struct stat st;
     int fd = open_target(cl->server, r->target, path, sizeof path, &st);
     if (fd < 0) {
-        send_error(c, HTTP_404_NOT_FOUND, cl->keep);
+        send_error(c, HTTP_404_NOT_FOUND, cl->keep_alive);
         return;
     }
 
@@ -123,7 +123,7 @@ static void handle_request(struct conn *c, struct http_client *cl, const struct 
     conn_read_pause(c);
 
     char head[512];
-    int hn = http_file_head(head, sizeof head, http_mime_for(path), st.st_size, cl->keep);
+    int hn = http_file_head(head, sizeof head, http_mime_for(path), st.st_size, cl->keep_alive);
     if (hn < 0 || conn_write(c, head, (size_t)hn) < 0) {
         close(fd);
         conn_abort(c, EIO);
@@ -132,7 +132,7 @@ static void handle_request(struct conn *c, struct http_client *cl, const struct 
 
     if (is_head || st.st_size == 0) {
         close(fd);
-        if (!cl->keep)
+        if (!cl->keep_alive)
             conn_close(c);
         return;
     }
@@ -168,7 +168,7 @@ static void client_on_drain(struct conn *c, void *ud) {
     struct http_client *cl = ud;
 
     if (cl->file_fd < 0) {
-        if (cl->keep)
+        if (cl->keep_alive)
             conn_read_resume(c);
         return;
     }
@@ -189,7 +189,7 @@ static void client_on_drain(struct conn *c, void *ud) {
     if (cl->remaining == 0) {
         close(cl->file_fd);
         cl->file_fd = -1;
-        if (!cl->keep)
+        if (!cl->keep_alive)
             conn_close(c);
     }
 }
