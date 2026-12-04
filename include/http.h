@@ -12,8 +12,8 @@
 #define SP ' '
 
 struct scanner{
-    char *cur;
-    char *end; /* one past the last byte */
+    const char *cur;
+    const char *end; /* one past the last byte */
 };
 
 enum http_status { HTTP_OK, HTTP_INCOMPLETE, HTTP_BAD };
@@ -31,7 +31,7 @@ struct http_request {
     size_t nheaders;
     size_t head_len; // bytes consumed incl. blank line
 };
-enum http_status http_parse(char *buf, size_t len, struct http_request *r);
+enum http_status http_parse(const char *buf, size_t len, struct http_request *r);
 
 /* X(number, NAME, reason). Add a row here and everything else follows. */
 #define HTTP_STATUS_LIST(X)                                                                                            \
@@ -78,8 +78,6 @@ int http_response_header(struct http_response *res, const char *name, const char
 int http_response_body(struct http_response *res, const void *data, size_t len);
 int http_response_build(struct http_response *res, const char **out, size_t *out_len);
 
-
-
 bool http_name_is(struct slice s, const char *lit);            /* case-insensitive */
 bool http_has_token(struct slice value, const char *tok);      /* "keep-alive, close" style lists */
 bool http_wants_keep_alive(const struct http_request *r);
@@ -92,5 +90,7 @@ int http_file_head(char *buf, size_t cap, const char *content_type, off_t size, 
 bool parse_method(struct scanner *s, struct slice* method);
 bool parse_version(struct scanner *s, int* minor);
 bool parse_target(struct scanner *s, struct slice *target);
+bool parse_header(struct scanner *s, struct http_header *h);
+bool parse_header_list(struct scanner *s, struct http_request *r);
 
 #endif

@@ -36,7 +36,7 @@ static bool consume_crlf(struct scanner *s) {
     return true;
 }
 
-bool consume_str(struct scanner *s, const char *x, size_t len) {
+static bool consume_str(struct scanner *s, const char *x, size_t len) {
     if (len == 0)
         return false;
 
@@ -52,7 +52,7 @@ bool consume_str(struct scanner *s, const char *x, size_t len) {
 }
 
 bool parse_method(struct scanner *s, struct slice *method) {
-    char *offset = s->cur;
+    const char *offset = s->cur;
 
     if (s->cur == s->end || !is_token(*(s->cur))) {
         return false;
@@ -76,7 +76,7 @@ bool parse_method(struct scanner *s, struct slice *method) {
 }
 
 bool parse_target(struct scanner *s, struct slice *target) {
-    char *off = s->cur;
+    const char *off = s->cur;
 
     while (s->cur < s->end && *s->cur != ' ')
         s->cur++;
@@ -84,7 +84,7 @@ bool parse_target(struct scanner *s, struct slice *target) {
     target->p = off;
     target->n = (size_t)(s->cur - off);
 
-    if (s->cur == s->end) {
+    if (s->cur == s->end || target->n == 0) {
         return false;
     }
 
@@ -94,12 +94,12 @@ bool parse_target(struct scanner *s, struct slice *target) {
 }
 
 bool parse_version(struct scanner *s, int *minor) {
-    if (consume_str(s, "HTTP/1.0\r\n", 11)) {
+    if (consume_str(s, "HTTP/1.0", 8)) {
         *minor = 0;
         return true;
     }
 
-    if (consume_str(s, "HTTP/1.1\r\n", 11)) {
+    if (consume_str(s, "HTTP/1.1", 8)) {
         *minor = 1;
         return true;
     }
@@ -109,7 +109,7 @@ bool parse_version(struct scanner *s, int *minor) {
 
 bool parse_header(struct scanner *s, struct http_header *h) {
 
-    char *name_off = s->cur;
+    const char *name_off = s->cur;
     // header-name must be token
     if (s->cur == s->end || !is_token(*(s->cur))) {
         return false;
@@ -133,17 +133,13 @@ bool parse_header(struct scanner *s, struct http_header *h) {
         s->cur++;
     }
 
-    char *value_off = s->cur;
-    if (s->cur == s->end || !is_field_value_char(*(s->cur))) {
-        s->cur = name_off;
-        return false;
-    }
+    const char *value_off = s->cur;
     while (s->cur < s->end && is_field_value_char(*s->cur)) {
         s->cur++;
     }
 
     // trim trailing space
-    while (s->cur < s->end && is_ows(*s->cur)) {
+    while (s->cur > value_off && is_ows(*(s->cur - 1))) {
         s->cur--;
     }
 
@@ -183,28 +179,28 @@ bool parse_header_list(struct scanner *s, struct http_request *r) {
 }
 
 
-enum http_status http_request_line_parse(struct scanner *s, struct http_request *r) {
-    if (!parse_method(s, &r->method)) {
-        return HTTP_INCOMPLETE;
-    }
-
-    if (!parse_target(s, &r->target)) {
-        return HTTP_INCOMPLETE;
-    }
-
-    if (!parse_version(s, &r->minor)) {
-        return HTTP_INCOMPLETE;
-    }
-
-    return HTTP_OK;
-}
-
-enum http_status http_parse(char *buf, size_t len, struct http_request *r) {
+enum http_status http_parse(const char *buf, size_t len, struct http_request *r) {
     memset(r, 0, sizeof *r);
     struct scanner s = {
         .cur = buf,
         .end = buf + len,
     };
+
+    if (!parse_method(&s, &r->method)) {
+        return HTTP_INCOMPLETE;
+    }
+
+    if (!parse_target(&s, &r->target)) {
+        return HTTP_INCOMPLETE;
+    }
+
+    if (!parse_version(&s, &r->minor)) {
+        return HTTP_INCOMPLETE;
+    }
+
+    if (!consume_crlf(&s)) {
+        return HTTP_INCOMPLETE;
+    }
 
     bool res = parse_header_list(&s, r);
     if (!res)
