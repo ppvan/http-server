@@ -1,6 +1,40 @@
-# C10k
+# http
 
-This project is my playground for learning about the [C10k problem](http://www.kegel.com/c10k.html). I hand-code a TCP echo server in C and load-test it with 10k+ concurrent connections using a custom epoll-based client.
+A async HTTP 1.1 server from scratch.
+- Fully async using `epoll`
+- Some what HTTP compliant, [follow RFC 9112](https://www.rfc-editor.org/info/rfc9112/)
+- Support Connection: keep-alive
+
+## Testing it out
+
+```sh
+make
+./build/http_server.out -r docs/ 127.0.0.1 8080 -v
+curl localhost:8080
+```
+
+This project is my playground for learning about the [C10k problem](http://www.kegel.com/c10k.html). I start from the `socket()`, make a TCP connection, echo server with threads, select then `poll` and finally `epoll`.
+
+After that, I build a async event loop system on top of `epoll` with io events, timers, micro tasks. Learn how `libuv` and `libenv` was creared and their core principle.
+
+Finally, I add a http-parser on top of event loop and you got a http server "almost" as fast as `nginx`.
+
+
+## The numbers
+
+Since http requests can re-use TCP connection, 10k http request is easy target.
+
+```
+wrk -t4 -c10000 -d30s --timeout 10s -H "Connection: keep-alive" http://127.0.0.1:8080/
+Running 30s test @ http://127.0.0.1:8080/
+  4 threads and 10000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   319.34ms   19.22ms 376.87ms   71.76%
+    Req/Sec     8.91k     6.09k   24.95k    66.46%
+  930630 requests in 30.07s, 403.35MB read
+Requests/sec:  30945.15
+Transfer/sec:     13.41MB
+```
 
 ## Environment
 
@@ -11,7 +45,7 @@ This project is my playground for learning about the [C10k problem](http://www.k
 | **RAM** | 32 GB |
 | **GPU** | AMD Radeon (4 GB) |
 
-## Results
+## C10k Results
 
 - [Thread per connection](#thread-per-connection)
 - [Select](#select)
@@ -129,24 +163,3 @@ Epoll can also handle 100k, as expected. However, the throughput is lower than `
 
 It may be caused by the `conn` abstraction layer I built on top of it. To compare this fairly, I need to add a `poll` backend to `conn.h`. But I'm too lazy, so let's ignore that and implement HTTP/1.1 instead of a simple echo server.
 
-
-### HTTP 1.1 server
-
-Added a simple http parser on top with keep alive to use `wrk` tools. Since http requests can re-use TCP connection, 10k http request is easy target.
-
-```
- wrk -t4 -c10000 -d30s --latency http://127.0.0.1:8080/
-Running 30s test @ http://127.0.0.1:8080/
-  4 threads and 10000 connections
-  Thread Stats   Avg      Stdev     Max   +/- Stdev
-    Latency   310.94ms   17.20ms 417.55ms   72.08%
-    Req/Sec     8.69k     6.06k   24.56k    63.70%
-  Latency Distribution
-     50%  310.00ms
-     75%  320.80ms
-     90%  330.53ms
-     99%  379.14ms
-  950000 requests in 30.03s, 293.56MB read
-Requests/sec:  31633.60
-Transfer/sec:      9.78M
-```

@@ -139,6 +139,7 @@ static void handle_request(struct conn *c, struct http_client *cl, const struct 
     cl->file_fd = fd;
     cl->remaining = (size_t)st.st_size;
 }
+
 static size_t client_on_read(struct conn *c, const void *buf, size_t len, void *ud) {
     struct http_client *cl = ud;
     struct http_request r;
