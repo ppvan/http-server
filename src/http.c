@@ -1,109 +1,217 @@
 #include "http.h"
 #include <errno.h> // IWYU pragma: keep
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
-static const char *find_byte(const char *p, const char *end, char c) {
-    if (p >= end)
-        return nullptr;
-    return memchr(p, c, (size_t)(end - p));
+bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+// http token char: https://www.rfc-editor.org/info/rfc9110#section-5.6.2
+bool is_token(char c) {
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' ||
+           c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~' || is_digit(c) || is_alpha(c);
 }
 
-static const char *find_crlf(const char *p, const char *end) {
-    for (const char *cr = find_byte(p, end, '\r'); cr != nullptr && cr + 1 < end; cr = find_byte(cr + 1, end, '\r')) {
-        if (cr[1] == '\n')
-            return cr;
-    }
-    return nullptr;
-}
-
+// is optional space: https://www.rfc-editor.org/info/rfc9110#section-5.6.3
 static bool is_ows(char c) { return c == ' ' || c == '\t'; }
 
-enum http_status http_request_line_parse(const char *buf, size_t len, struct http_request *r, size_t *cursor) {
-    const char *end = buf + len;
+// http vchar, but I reduce to just ASCII since I don't know UTF-8
+// https://www.rfc-editor.org/info/rfc9110/#section-5.5
+static bool is_field_value_char(char c) { return c == ' ' || c == '\t' || (c >= 0x21 && c <= 0x7E); }
 
-    const char *eol = find_crlf(buf, end);
-    if (eol == nullptr)
-        return HTTP_INCOMPLETE; /* line not fully received yet */
+static bool consume_char(struct scanner *s, const char c) {
+    if (1 > (s->end - s->cur) || *s->cur != c)
+        return false;
+    s->cur++;
+    return true;
+}
 
-    /* From here the line is complete, so any defect is final. */
-    const char *sp1 = find_byte(buf, eol, ' ');
-    if (sp1 == nullptr || sp1 == buf)
-        return HTTP_BAD;
+static bool consume_crlf(struct scanner *s) {
+    if (2 > s->end - s->cur || s->cur[0] != '\r' || s->cur[1] != '\n')
+        return false;
+    s->cur += 2;
+    return true;
+}
 
-    const char *target = sp1 + 1;
-    const char *sp2 = find_byte(target, eol, ' ');
-    if (sp2 == nullptr || sp2 == target)
-        return HTTP_BAD;
+bool consume_str(struct scanner *s, const char *x, size_t len) {
+    if (len == 0)
+        return false;
 
-    const char *ver = sp2 + 1;
-    if (eol - ver != 8 || memcmp(ver, "HTTP/1.", 7) != 0 || (ver[7] != '0' && ver[7] != '1'))
-        return HTTP_BAD;
+    if ((long)len > (s->end - s->cur))
+        return false;
 
-    r->method = (struct slice){.p = buf, .n = (size_t)(sp1 - buf)};
-    r->target = (struct slice){.p = target, .n = (size_t)(sp2 - target)};
-    r->minor = ver[7] - '0';
+    for (size_t i = 0; i < len; i++)
+        if (*(s->cur + i) != x[i])
+            return false;
 
-    *cursor = (size_t)(eol + 2 - buf);
+    s->cur += len;
+    return true;
+}
+
+bool parse_method(struct scanner *s, struct slice *method) {
+    char *offset = s->cur;
+
+    if (s->cur == s->end || !is_token(*(s->cur))) {
+        return false;
+    }
+    s->cur++;
+
+    while (s->cur < s->end && is_token(*s->cur)) {
+        s->cur++;
+    }
+
+    method->p = offset;
+    method->n = (size_t)(s->cur - offset);
+
+    bool ok = consume_char(s, SP);
+    if (!ok) {
+        s->cur = offset;
+        return false;
+    }
+
+    return true;
+}
+
+bool parse_target(struct scanner *s, struct slice *target) {
+    char *off = s->cur;
+
+    while (s->cur < s->end && *s->cur != ' ')
+        s->cur++;
+
+    target->p = off;
+    target->n = (size_t)(s->cur - off);
+
+    if (s->cur == s->end) {
+        return false;
+    }
+
+    s->cur++;
+
+    return true;
+}
+
+bool parse_version(struct scanner *s, int *minor) {
+    if (consume_str(s, "HTTP/1.0\r\n", 11)) {
+        *minor = 0;
+        return true;
+    }
+
+    if (consume_str(s, "HTTP/1.1\r\n", 11)) {
+        *minor = 1;
+        return true;
+    }
+
+    return false;
+}
+
+bool parse_header(struct scanner *s, struct http_header *h) {
+
+    char *name_off = s->cur;
+    // header-name must be token
+    if (s->cur == s->end || !is_token(*(s->cur))) {
+        return false;
+    }
+    s->cur++;
+    while (s->cur < s->end && is_token(*s->cur)) {
+        s->cur++;
+    }
+
+    h->name.p = name_off;
+    h->name.n = (size_t)(s->cur - name_off);
+
+    // the middle colon
+    if (!consume_char(s, ':')) {
+        s->cur = name_off;
+        return false;
+    }
+
+    // space before values
+    while (s->cur < s->end && is_ows(*s->cur)) {
+        s->cur++;
+    }
+
+    char *value_off = s->cur;
+    if (s->cur == s->end || !is_field_value_char(*(s->cur))) {
+        s->cur = name_off;
+        return false;
+    }
+    while (s->cur < s->end && is_field_value_char(*s->cur)) {
+        s->cur++;
+    }
+
+    // trim trailing space
+    while (s->cur < s->end && is_ows(*s->cur)) {
+        s->cur--;
+    }
+
+    h->value.p = value_off;
+    h->value.n = (size_t)(s->cur - value_off);
+
+    // consume trailing space
+    while (s->cur < s->end && is_ows(*s->cur)) {
+        s->cur++;
+    }
+
+    // the final /r/n
+    if (!consume_crlf(s)) {
+        s->cur = name_off;
+        return false;
+    }
+
+    return true;
+}
+
+bool parse_header_list(struct scanner *s, struct http_request *r) {
+    size_t num_headers = 0;
+    while (!consume_crlf(s)) {
+        if (num_headers == MAX_HEADERS)
+            return false;
+
+        if (!parse_header(s, &r->headers[num_headers])) {
+            return false;
+        }
+
+        num_headers++;
+    }
+
+    r->nheaders = num_headers;
+
+    return true;
+}
+
+
+enum http_status http_request_line_parse(struct scanner *s, struct http_request *r) {
+    if (!parse_method(s, &r->method)) {
+        return HTTP_INCOMPLETE;
+    }
+
+    if (!parse_target(s, &r->target)) {
+        return HTTP_INCOMPLETE;
+    }
+
+    if (!parse_version(s, &r->minor)) {
+        return HTTP_INCOMPLETE;
+    }
+
     return HTTP_OK;
 }
 
-enum http_status http_headers_parse(const char *buf, size_t len, struct http_request *r, size_t *consumed) {
-    const char *p = buf;
-    const char *end = buf + len;
-
-    r->nheaders = 0;
-
-    for (;;) {
-        const char *eol = find_crlf(p, end);
-        if (eol == nullptr)
-            return HTTP_INCOMPLETE; /* no blank line yet, keep reading */
-
-        if (eol == p) { /* blank line: end of headers */
-            *consumed = (size_t)(eol + 2 - buf);
-            return HTTP_OK;
-        }
-
-        if (r->nheaders >= ARRAY_LEN(r->headers))
-            return HTTP_BAD; /* more than 32 headers */
-
-        const char *colon = find_byte(p, eol, ':');
-        if (colon == nullptr || colon == p || is_ows(colon[-1]))
-            return HTTP_BAD;
-
-        const char *vbeg = colon + 1;
-        const char *vend = eol;
-        while (vbeg < vend && is_ows(*vbeg))
-            vbeg++;
-        while (vend > vbeg && is_ows(vend[-1]))
-            vend--;
-
-        r->headers[r->nheaders++] = (struct http_header){
-            .name = {.p = p, .n = (size_t)(colon - p)},
-            .value = {.p = vbeg, .n = (size_t)(vend - vbeg)},
-        };
-
-        p = eol + 2;
-    }
-}
-
-enum http_status http_parse(const char *buf, size_t len, struct http_request *r) {
+enum http_status http_parse(char *buf, size_t len, struct http_request *r) {
     memset(r, 0, sizeof *r);
+    struct scanner s = {
+        .cur = buf,
+        .end = buf + len,
+    };
 
-    size_t line_len = 0;
-    enum http_status s = http_request_line_parse(buf, len, r, &line_len);
-    if (s != HTTP_OK)
-        return s;
+    bool res = parse_header_list(&s, r);
+    if (!res)
+        return HTTP_BAD;
 
-    size_t headers_len = 0;
-    s = http_headers_parse(buf + line_len, len - line_len, r, &headers_len);
-    if (s != HTTP_OK)
-        return s;
+    r->head_len = (size_t)(s.cur - buf);
 
-    r->head_len = line_len + headers_len;
     return HTTP_OK;
 }
 

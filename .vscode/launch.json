@@ -2,6 +2,14 @@
   "version": "0.2.0",
   "configurations": [
     {
+        "type": "lldb",
+        "request": "launch",
+        "name": "Http parser test",
+        "program": "${workspaceFolder}/build/http_test.out",
+        "args": [],
+        "cwd": "${workspaceFolder}"
+    },
+    {
       "type": "lldb",
       "request": "launch",
       "name": "Debug server",

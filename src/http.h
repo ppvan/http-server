@@ -6,8 +6,15 @@
 #include <string.h>
 
 #define MAX_HEADER_SIZE 8 * 1024
+#define MAX_HEADERS 32
 #define HTTP_RESP_BUF_SIZE 16 * 1024
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+#define SP ' '
+
+struct scanner{
+    char *cur;
+    char *end; /* one past the last byte */
+};
 
 enum http_status { HTTP_OK, HTTP_INCOMPLETE, HTTP_BAD };
 struct slice {
@@ -24,7 +31,7 @@ struct http_request {
     size_t nheaders;
     size_t head_len; // bytes consumed incl. blank line
 };
-enum http_status http_parse(const char *buf, size_t len, struct http_request *r);
+enum http_status http_parse(char *buf, size_t len, struct http_request *r);
 
 /* X(number, NAME, reason). Add a row here and everything else follows. */
 #define HTTP_STATUS_LIST(X)                                                                                            \
@@ -81,5 +88,9 @@ bool http_target_is_safe(struct slice target);                 /* no "..", NUL, 
 const char *http_mime_for(const char *path);
 
 int http_file_head(char *buf, size_t cap, const char *content_type, off_t size, bool keep);
+
+bool parse_method(struct scanner *s, struct slice* method);
+bool parse_version(struct scanner *s, int* minor);
+bool parse_target(struct scanner *s, struct slice *target);
 
 #endif
