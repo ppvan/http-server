@@ -60,7 +60,7 @@ static void send_simple(struct conn *c, enum http_code code, const char *type, c
 
     http_response_status(res, code);
     http_response_header(res, "Content-Type", type);
-    http_response_header(res, "Connection", keep_alive ? "keep_alive-alive" : "close");
+    http_response_header(res, "Connection", keep_alive ? "keep-alive" : "close");
     http_response_body(res, body, strlen(body));
 
     const char *out;
@@ -101,7 +101,7 @@ static int open_target(const struct http_server *s, struct slice target, char *p
 }
 
 static void handle_request(struct conn *c, struct http_client *cl, const struct http_request *r) {
-    cl->keep_alive = http_wants_keep_alive(r);
+    cl->keep_alive = r->keep_alive;
 
     bool is_get = http_name_is(r->method, "GET");
     bool is_head = http_name_is(r->method, "HEAD");
@@ -118,8 +118,7 @@ static void handle_request(struct conn *c, struct http_client *cl, const struct 
         return;
     }
 
-    /* Pause so a pipelined request or a client FIN can't interfere (or close
-     * the connection) while the response is streaming. */
+    /* One request in flight: don't read again until the response has drained. */
     conn_read_pause(c);
 
     char head[512];
@@ -140,30 +139,26 @@ static void handle_request(struct conn *c, struct http_client *cl, const struct 
     cl->file_fd = fd;
     cl->remaining = (size_t)st.st_size;
 }
-
 static size_t client_on_read(struct conn *c, const void *buf, size_t len, void *ud) {
     struct http_client *cl = ud;
     struct http_request r;
 
     switch (http_parse(buf, len, &r)) {
     case HTTP_INCOMPLETE:
-        if (len >= MAX_HEADER_SIZE) {
-            send_error(c, HTTP_431_HEADER_FIELDS_TOO_LARGE, false);
-            return len;
-        }
-        return 0;
+        return 0; /* the parser enforces the head and body limits */
 
     case HTTP_BAD:
-        send_error(c, HTTP_400_BAD_REQUEST, false);
+        cl->keep_alive = false;
+        send_error(c, r.status, false);
         return len;
 
     case HTTP_OK:
+        if (len > r.head_len + r.body.n)
+            r.keep_alive = false;
         handle_request(c, cl, &r);
-        return r.head_len;
+        return len;
     }
-    return len;
 }
-
 static void client_on_drain(struct conn *c, void *ud) {
     struct http_client *cl = ud;
 

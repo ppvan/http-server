@@ -1,6 +1,7 @@
 #include "http.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static int tests_passed = 0;
 
@@ -18,7 +19,6 @@ static int tests_passed = 0;
         printf(GREEN "PASS" RESET "\n");                                                                               \
         tests_passed++;                                                                                                \
     } while (0)
-
 
 static void test_parse_method(void) {
     struct slice method;
@@ -57,7 +57,6 @@ static void test_parse_method(void) {
         struct scanner s = {.cur = buf, .end = buf};
 
         assert(!parse_method(&s, &method));
-        assert(s.cur == buf);
     }
 
     // Invalid first character
@@ -66,7 +65,6 @@ static void test_parse_method(void) {
         struct scanner s = {.cur = buf, .end = buf + 5};
 
         assert(!parse_method(&s, &method));
-        assert(s.cur == buf);
     }
 
     // Invalid character inside method
@@ -75,7 +73,6 @@ static void test_parse_method(void) {
         struct scanner s = {.cur = buf, .end = buf + 5};
 
         assert(!parse_method(&s, &method));
-        assert(s.cur == buf);
     }
 
     // Missing trailing SP
@@ -84,7 +81,6 @@ static void test_parse_method(void) {
         struct scanner s = {.cur = buf, .end = buf + 3};
 
         assert(!parse_method(&s, &method));
-        assert(s.cur == buf);
     }
 
     // Method followed by a non-SP delimiter
@@ -93,7 +89,6 @@ static void test_parse_method(void) {
         struct scanner s = {.cur = buf, .end = buf + 4};
 
         assert(!parse_method(&s, &method));
-        assert(s.cur == buf);
     }
 
     // Only the available scanner range should be parsed
@@ -102,16 +97,14 @@ static void test_parse_method(void) {
         struct scanner s = {.cur = buf, .end = buf + 3};
 
         assert(!parse_method(&s, &method));
-        assert(s.cur == buf);
     }
 }
-
 
 #include <assert.h>
 #include <string.h>
 
 static struct scanner scanner_from(const char *buf) {
-    return (struct scanner) {
+    return (struct scanner){
         .cur = buf,
         .end = buf + strlen(buf),
     };
@@ -324,12 +317,10 @@ static void test_parse_header_list(void) {
 
     // Multiple headers
     {
-        struct scanner s = scanner_from(
-            "Host: example.com\r\n"
-            "Content-Length: 123\r\n"
-            "Connection: keep-alive\r\n"
-            "\r\n"
-        );
+        struct scanner s = scanner_from("Host: example.com\r\n"
+                                        "Content-Length: 123\r\n"
+                                        "Connection: keep-alive\r\n"
+                                        "\r\n");
         r = (struct http_request){0};
 
         assert(parse_header_list(&s, &r));
@@ -347,11 +338,9 @@ static void test_parse_header_list(void) {
 
     // Duplicate headers are allowed
     {
-        struct scanner s = scanner_from(
-            "Accept: text/html\r\n"
-            "Accept: application/json\r\n"
-            "\r\n"
-        );
+        struct scanner s = scanner_from("Accept: text/html\r\n"
+                                        "Accept: application/json\r\n"
+                                        "\r\n");
         r = (struct http_request){0};
 
         assert(parse_header_list(&s, &r));
@@ -370,11 +359,9 @@ static void test_parse_header_list(void) {
 
     // Malformed header
     {
-        struct scanner s = scanner_from(
-            "Host: example.com\r\n"
-            "Invalid Header\r\n"
-            "\r\n"
-        );
+        struct scanner s = scanner_from("Host: example.com\r\n"
+                                        "Invalid Header\r\n"
+                                        "\r\n");
         r = (struct http_request){0};
 
         assert(!parse_header_list(&s, &r));
@@ -403,6 +390,141 @@ static void test_parse_header_list(void) {
     }
 }
 
+static enum parser_result parse_str(const char *req, struct http_request *r) { return http_parse(req, strlen(req), r); }
+
+static void test_request_without_body(void) {
+    const char *req = "GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
+    struct http_request r;
+
+    assert(parse_str(req, &r) == HTTP_OK);
+    assert_slice(r.method, "GET");
+    assert_slice(r.target, "/a");
+    assert(r.minor == 1);
+    assert(r.nheaders == 1);
+    assert(r.head_len == strlen(req));
+    assert(r.body.n == 0);
+    assert(r.keep_alive);
+}
+
+static void test_every_prefix_incomplete(void) {
+    const char *req = "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+    struct http_request r;
+
+    for (size_t n = 0; n < strlen(req); n++)
+        assert(http_parse(req, n, &r) == HTTP_INCOMPLETE);
+
+    assert(parse_str(req, &r) == HTTP_OK);
+    assert_slice(r.body, "hello");
+}
+
+static void test_extra_bytes_not_in_body(void) {
+    const char *req = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiGET /";
+    struct http_request r;
+
+    assert(parse_str(req, &r) == HTTP_OK);
+    assert_slice(r.body, "hi");
+    assert(r.head_len + r.body.n == strlen(req) - 5);
+}
+
+static void test_keep_alive(void) {
+    const struct {
+        const char *req;
+        bool expected;
+    } cases[] = {
+        {"GET / HTTP/1.1\r\nHost: x\r\n\r\n", true},
+        {"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", false},
+        {"GET / HTTP/1.1\r\nHost: x\r\ncOnNeCtIoN: CLOSE\r\n\r\n", false},
+        {"GET / HTTP/1.1\r\nHost: x\r\nConnection: foo , close\r\n\r\n", false},
+        {"GET / HTTP/1.0\r\n\r\n", false},
+        {"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", true},
+        {"GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n", false},
+    };
+
+    for (size_t i = 0; i < ARRAY_LEN(cases); i++) {
+        struct http_request r;
+        assert(parse_str(cases[i].req, &r) == HTTP_OK);
+        assert(r.keep_alive == cases[i].expected);
+    }
+}
+
+static void test_bad_requests(void) {
+    const struct {
+        const char *req;
+        int status;
+    } cases[] = {
+        {"GET / HTTP/1.1\r\n\r\n", 400},
+        {"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400},
+        {"GET / HTTP/2.0\r\nHost: x\r\n\r\n", 400},
+        {"GET  HTTP/1.1\r\nHost: x\r\n\r\n", 400},
+        {"GET /a\tb HTTP/1.1\r\nHost: x\r\n\r\n", 400},
+        {"GET /a\r\nX HTTP/1.1\r\nHost: x\r\n\r\n", 400},
+        {"GET / HTTP/1.1\r\nHost : x\r\n\r\n", 400},
+        {"GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n", 400},
+        {"POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\n\r\n", 400},
+        {"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n", 400},
+        {"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1, 1\r\n\r\n", 400},
+        {"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", 400},
+        {"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 524289\r\n\r\n", 413},
+        {"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999999\r\n\r\n", 413},
+        {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", 501},
+    };
+
+    for (size_t i = 0; i < ARRAY_LEN(cases); i++) {
+        struct http_request r;
+        assert(parse_str(cases[i].req, &r) == HTTP_BAD);
+        printf("actual: %d, expect: %d\n", r.status, cases[i].status);
+        assert((int)r.status == cases[i].status);
+        assert(!r.keep_alive);
+    }
+}
+
+static void test_nul_in_target(void) {
+    static const char req[] = "GET /a\0b HTTP/1.1\r\nHost: x\r\n\r\n";
+    struct http_request r;
+
+    assert(http_parse(req, sizeof(req) - 1, &r) == HTTP_BAD);
+}
+
+static void test_max_body(void) {
+    const size_t body = MAX_BODY_SIZE;
+    char *buf = malloc(body + 128);
+    assert(buf != NULL);
+
+    int n = snprintf(buf, 128, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", body);
+    assert(n > 0 && n < 128);
+    size_t head = (size_t)n;
+    memset(buf + head, 'a', body);
+
+    struct http_request r;
+    assert(http_parse(buf, head + body - 1, &r) == HTTP_INCOMPLETE);
+    assert(http_parse(buf, head + body, &r) == HTTP_OK);
+    assert(r.body.n == body);
+
+    free(buf);
+}
+
+/* Builds a valid request whose head is exactly `size` bytes. */
+static void fill_head(char *buf, size_t size) {
+    const char *start = "GET / HTTP/1.1\r\nHost: x\r\nX: ";
+    size_t n = strlen(start);
+
+    memcpy(buf, start, n);
+    memset(buf + n, 'a', size - n - 4);
+    memcpy(buf + size - 4, "\r\n\r\n", 4);
+}
+
+static void test_head_limit(void) {
+    char buf[MAX_HEADER_SIZE + 1];
+    struct http_request r;
+
+    fill_head(buf, MAX_HEADER_SIZE);
+    assert(http_parse(buf, MAX_HEADER_SIZE, &r) == HTTP_OK);
+
+    fill_head(buf, MAX_HEADER_SIZE + 1);
+    assert(http_parse(buf, MAX_HEADER_SIZE - 1, &r) == HTTP_INCOMPLETE);
+    assert(http_parse(buf, MAX_HEADER_SIZE + 1, &r) == HTTP_BAD);
+    assert(r.status == HTTP_431_HEADER_FIELDS_TOO_LARGE);
+}
 
 int main(void) {
 
@@ -414,6 +536,14 @@ int main(void) {
     RUN_TEST(test_parse_header_list);
     RUN_TEST(test_parse_version);
     RUN_TEST(test_parse_target);
+    RUN_TEST(test_request_without_body);
+    RUN_TEST(test_every_prefix_incomplete);
+    RUN_TEST(test_extra_bytes_not_in_body);
+    RUN_TEST(test_keep_alive);
+    RUN_TEST(test_bad_requests);
+    RUN_TEST(test_nul_in_target);
+    RUN_TEST(test_max_body);
+    RUN_TEST(test_head_limit);
 
     printf("------------------------------------------------\n");
     printf(GREEN BOLD "All %d tests passed!" RESET "\n\n", tests_passed);

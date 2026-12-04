@@ -5,12 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-bool is_digit(char c) { return c >= '0' && c <= '9'; }
+static bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
-bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 
 // http token char: https://www.rfc-editor.org/info/rfc9110#section-5.6.2
-bool is_token(char c) {
+static bool is_token(char c) {
     return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' ||
            c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~' || is_digit(c) || is_alpha(c);
 }
@@ -20,7 +20,7 @@ static bool is_ows(char c) { return c == ' ' || c == '\t'; }
 
 // http vchar, but I reduce to just ASCII since I don't know UTF-8
 // https://www.rfc-editor.org/info/rfc9110/#section-5.5
-static bool is_field_value_char(char c) { return c == ' ' || c == '\t' || (c >= 0x21 && c <= 0x7E); }
+static bool is_vchar(char c) { return c >= 0x21 && c <= 0x7E; }
 
 static bool consume_char(struct scanner *s, const char c) {
     if (1 > (s->end - s->cur) || *s->cur != c)
@@ -68,7 +68,6 @@ bool parse_method(struct scanner *s, struct slice *method) {
 
     bool ok = consume_char(s, SP);
     if (!ok) {
-        s->cur = offset;
         return false;
     }
 
@@ -78,19 +77,13 @@ bool parse_method(struct scanner *s, struct slice *method) {
 bool parse_target(struct scanner *s, struct slice *target) {
     const char *off = s->cur;
 
-    while (s->cur < s->end && *s->cur != ' ')
+    while (s->cur < s->end && is_vchar(*s->cur))
         s->cur++;
 
     target->p = off;
     target->n = (size_t)(s->cur - off);
 
-    if (s->cur == s->end || target->n == 0) {
-        return false;
-    }
-
-    s->cur++;
-
-    return true;
+    return target->n > 0 && consume_char(s, SP);
 }
 
 bool parse_version(struct scanner *s, int *minor) {
@@ -124,7 +117,6 @@ bool parse_header(struct scanner *s, struct http_header *h) {
 
     // the middle colon
     if (!consume_char(s, ':')) {
-        s->cur = name_off;
         return false;
     }
 
@@ -134,7 +126,7 @@ bool parse_header(struct scanner *s, struct http_header *h) {
     }
 
     const char *value_off = s->cur;
-    while (s->cur < s->end && is_field_value_char(*s->cur)) {
+    while (s->cur < s->end && (is_vchar(*s->cur) || is_ows(*s->cur))) {
         s->cur++;
     }
 
@@ -153,7 +145,6 @@ bool parse_header(struct scanner *s, struct http_header *h) {
 
     // the final /r/n
     if (!consume_crlf(s)) {
-        s->cur = name_off;
         return false;
     }
 
@@ -178,38 +169,126 @@ bool parse_header_list(struct scanner *s, struct http_request *r) {
     return true;
 }
 
+static enum parser_result bad(struct http_request *r, enum http_code status) {
+    r->status = status;
+    r->keep_alive = false;
+    return HTTP_BAD;
+}
 
-enum http_status http_parse(const char *buf, size_t len, struct http_request *r) {
-    memset(r, 0, sizeof *r);
-    struct scanner s = {
-        .cur = buf,
-        .end = buf + len,
-    };
+static bool slice_ieq(struct slice s, const char *lit) {
+    return s.n == strlen(lit) && strncasecmp(s.p, lit, s.n) == 0;
+}
 
-    if (!parse_method(&s, &r->method)) {
-        return HTTP_INCOMPLETE;
+static struct slice slice_trim(struct slice s) {
+    while (s.n > 0 && is_ows(s.p[0])) {
+        s.p++;
+        s.n--;
+    }
+    while (s.n > 0 && is_ows(s.p[s.n - 1]))
+        s.n--;
+    return s;
+}
+
+    static bool parse_content_length(struct slice s, size_t *out) {
+    size_t v = 0;
+    for (size_t i = 0; i < s.n; i++) {
+        if (s.p[i] < '0' || s.p[i] > '9')
+            return false;
+        v = v * 10 + (size_t)(s.p[i] - '0');
+        if (v > MAX_BODY_SIZE)
+            v = MAX_BODY_SIZE + 1;
+    }
+    *out = v;
+    return s.n > 0;
+}
+
+static void scan_connection(struct slice v, bool *close, bool *keep) {
+    while (v.n > 0) {
+        const char *comma = memchr(v.p, ',', v.n);
+        size_t n = comma ? (size_t)(comma - v.p) : v.n;
+        struct slice tok = slice_trim((struct slice){v.p, n});
+
+        if (slice_ieq(tok, "close"))
+            *close = true;
+        else if (slice_ieq(tok, "keep-alive"))
+            *keep = true;
+
+        size_t step = comma ? n + 1 : n;
+        v.p += step;
+        v.n -= step;
+    }
+}
+
+static enum parser_result check_headers(struct http_request *r, size_t *body_len) {
+    size_t hosts = 0, lengths = 0;
+    bool has_te = false, close = false, keep = false;
+    *body_len = 0;
+
+    for (size_t i = 0; i < r->nheaders; i++) {
+        struct http_header *h = &r->headers[i];
+        h->value = slice_trim(h->value);
+
+        if (slice_ieq(h->name, "host")) {
+            hosts++;
+        } else if (slice_ieq(h->name, "content-length")) {
+            if (++lengths > 1 || !parse_content_length(h->value, body_len))
+                return bad(r, HTTP_400_BAD_REQUEST);
+        } else if (slice_ieq(h->name, "transfer-encoding")) {
+            has_te = true;
+        } else if (slice_ieq(h->name, "connection")) {
+            scan_connection(h->value, &close, &keep);
+        }
     }
 
-    if (!parse_target(&s, &r->target)) {
-        return HTTP_INCOMPLETE;
-    }
+    if (hosts > 1 || (r->minor == 1 && hosts == 0))
+        return bad(r, HTTP_400_BAD_REQUEST);
+    if (has_te)
+        return bad(r, HTTP_501_NOT_IMPLEMENTED);
+    if (*body_len > MAX_BODY_SIZE)
+        return bad(r, HTTP_413_CONTENT_TOO_LARGE);
 
-    if (!parse_version(&s, &r->minor)) {
-        return HTTP_INCOMPLETE;
-    }
-
-    if (!consume_crlf(&s)) {
-        return HTTP_INCOMPLETE;
-    }
-
-    bool res = parse_header_list(&s, r);
-    if (!res)
-        return HTTP_BAD;
-
-    r->head_len = (size_t)(s.cur - buf);
-
+    r->keep_alive = !close && (r->minor == 1 || keep);
     return HTTP_OK;
 }
+
+static enum parser_result find_head_end(const char *buf, size_t len, size_t *head_len, struct http_request *r) {
+    size_t window = len < MAX_HEADER_SIZE ? len : MAX_HEADER_SIZE;
+    const char *blank = memmem(buf, window, "\r\n\r\n", 4);
+
+    if (blank == nullptr)
+        return len >= MAX_HEADER_SIZE ? bad(r, HTTP_431_HEADER_FIELDS_TOO_LARGE) : HTTP_INCOMPLETE;
+
+    *head_len = (size_t)(blank - buf) + 4;
+    return HTTP_OK;
+}
+
+enum parser_result http_parse(const char *buf, size_t len, struct http_request *r) {
+    memset(r, 0, sizeof *r);
+
+    size_t head_len;
+    enum parser_result res = find_head_end(buf, len, &head_len, r);
+    if (res != HTTP_OK)
+        return res;
+
+    struct scanner s = {.cur = buf, .end = buf + head_len};
+    if (!parse_method(&s, &r->method) || !parse_target(&s, &r->target) ||
+        !parse_version(&s, &r->minor) || !consume_crlf(&s) ||
+        !parse_header_list(&s, r))
+        return bad(r, HTTP_400_BAD_REQUEST);
+
+    r->head_len = head_len;
+
+    size_t body_len;
+    if (check_headers(r, &body_len) != HTTP_OK)
+        return HTTP_BAD;
+
+    if (len - head_len < body_len)
+        return HTTP_INCOMPLETE;
+
+    r->body = (struct slice){buf + head_len, body_len};
+    return HTTP_OK;
+}
+
 
 /* Layout of res->buffer:
  *
@@ -404,29 +483,6 @@ bool http_has_token(struct slice v, const char *tok) {
         p = q;
     }
     return false;
-}
-
-bool http_wants_keep_alive(const struct http_request *r) {
-    bool keep = r->minor >= 1;
-
-    for (size_t i = 0; i < r->nheaders; i++) {
-        const struct http_header *h = &r->headers[i];
-
-        /* Request bodies are never read, so leftover body bytes would be
-         * parsed as the next request. Close instead. */
-        if (http_name_is(h->name, "Transfer-Encoding"))
-            return false;
-        if (http_name_is(h->name, "Content-Length") && !(h->value.n == 1 && h->value.p[0] == '0'))
-            return false;
-
-        if (http_name_is(h->name, "Connection")) {
-            if (http_has_token(h->value, "close"))
-                return false;
-            if (http_has_token(h->value, "keep-alive"))
-                keep = true;
-        }
-    }
-    return keep;
 }
 
 struct slice http_target_normalize(struct slice t) {

@@ -5,9 +5,11 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MAX_HEADER_SIZE 8 * 1024
+#define MAX_HEADER_SIZE (8 * 1024)
 #define MAX_HEADERS 32
-#define HTTP_RESP_BUF_SIZE 16 * 1024
+#define MAX_BODY_SIZE (512 * 1024)
+#define HTTP_RESP_BUF_SIZE (16 * 1024)
+
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define SP ' '
 
@@ -16,7 +18,7 @@ struct scanner{
     const char *end; /* one past the last byte */
 };
 
-enum http_status { HTTP_OK, HTTP_INCOMPLETE, HTTP_BAD };
+enum parser_result { HTTP_OK, HTTP_INCOMPLETE, HTTP_BAD };
 struct slice {
     const char *p;
     size_t n;
@@ -24,14 +26,6 @@ struct slice {
 struct http_header {
     struct slice name, value;
 };
-struct http_request {
-    struct slice method, target;
-    int minor; // HTTP/1.x
-    struct http_header headers[32];
-    size_t nheaders;
-    size_t head_len; // bytes consumed incl. blank line
-};
-enum http_status http_parse(const char *buf, size_t len, struct http_request *r);
 
 /* X(number, NAME, reason). Add a row here and everything else follows. */
 #define HTTP_STATUS_LIST(X)                                                                                            \
@@ -57,6 +51,20 @@ enum http_code {
     HTTP_STATUS_LIST(X)
 #undef X
 };
+
+struct http_request {
+    struct slice method, target;
+    int minor;
+    struct http_header headers[MAX_HEADERS];
+    size_t nheaders;
+    size_t head_len;    /* includes blank line */
+    struct slice body;  /* total consumed = head_len + body.n */
+    bool keep_alive;
+    enum http_code status;         /* error status when HTTP_BAD */
+};
+
+enum parser_result http_parse(const char *buf, size_t len, struct http_request *r);
+
 struct http_response {
     enum http_code status_code; /* 0 = not set yet */
     const char *reason;         /* points to static storage */
@@ -80,7 +88,6 @@ int http_response_build(struct http_response *res, const char **out, size_t *out
 
 bool http_name_is(struct slice s, const char *lit);            /* case-insensitive */
 bool http_has_token(struct slice value, const char *tok);      /* "keep-alive, close" style lists */
-bool http_wants_keep_alive(const struct http_request *r);
 struct slice http_target_normalize(struct slice target);       /* strips ?query, "/" -> "/index.html" */
 bool http_target_is_safe(struct slice target);                 /* no "..", NUL, or relative form */
 const char *http_mime_for(const char *path);
