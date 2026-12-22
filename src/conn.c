@@ -205,7 +205,7 @@ static void handle_readable(struct conn *c) {
             // Buffer still full. If the app paused inside on_read this is
             // legitimate backpressure; otherwise it broke the contract.
             // Either way never recv() with length 0 (it looks like EOF).
-            if (c->paused)
+            if (!c->paused)
                 conn_abort(c, EMSGSIZE);
             return;
         }
